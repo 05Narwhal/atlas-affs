@@ -655,7 +655,7 @@ impl FileSystem for Affs {
             .map(|h| latin1(&h.name))
             .unwrap_or_default();
         let mut info = VolumeInfo::new(name);
-        info.format = Some(if self.inner.dos.ffs() { "FFS" } else { "OFS" });
+        info.format = Some(if self.inner.dos.ffs() { "AFFS" } else { "OFS" });
         info.total_bytes = Some(u64::from(self.inner.total) * self.inner.bs as u64);
         info.free_bytes = self.inner.free_blocks.map(|b| b * self.inner.bs as u64);
         info.local_times = true;

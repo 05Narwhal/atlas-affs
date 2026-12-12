@@ -51,7 +51,7 @@ fn sample_lists_and_reads_every_file() {
     let fs = open(SAMPLE);
     let info = fs.info();
     assert_eq!(info.name, "Sample");
-    assert_eq!(info.format, Some("FFS"));
+    assert_eq!(info.format, Some("AFFS"));
     assert_eq!(fs.dos_type().0, 3);
     let names: Vec<String> = list(&fs, fs.root()).into_iter().map(|e| e.0).collect();
     assert_eq!(names, ["big.bin", "empty.bin", "small.txt", "sub"]);
@@ -85,7 +85,7 @@ fn sample_comment_protection_and_dates() {
         b"a comment"
     );
     assert_eq!(fs.metadata(fs.root()).unwrap().kind, NodeKind::Directory);
-    assert!(fs.info().free_bytes.is_some());
+    assert_eq!(fs.info().free_bytes, Some(57856));
 }
 
 #[test]
@@ -153,11 +153,16 @@ fn compare_tree(fs: &Affs, dir: NodeId, exp: &std::path::Path) -> usize {
         let path = exp.join(&name);
         match kind {
             NodeKind::Directory => {
-                assert!(path.is_dir(), "{} is not a folder in the reference", path.display());
+                assert!(
+                    path.is_dir(),
+                    "{} is not a folder in the reference",
+                    path.display()
+                );
                 files += compare_tree(fs, node, &path);
             }
             NodeKind::File => {
-                let want = std::fs::read(&path).unwrap_or_else(|_| panic!("{} missing", path.display()));
+                let want =
+                    std::fs::read(&path).unwrap_or_else(|_| panic!("{} missing", path.display()));
                 assert_eq!(read_all(fs, node), want, "{}", path.display());
                 files += 1;
             }
@@ -186,8 +191,17 @@ fn reference_images_read_equal() {
         }
         let fs = open(&std::fs::read(&p).unwrap());
         let n = compare_tree(&fs, fs.root(), &exp);
-        eprintln!("{}: {} files equal ({})", p.display(), n, fs.dos_type().name());
+        eprintln!(
+            "{}: {} files equal ({})",
+            p.display(),
+            n,
+            fs.dos_type().name()
+        );
         assert!(n > 0);
+        if p.file_name().is_some_and(|n| n == "big.hdf") {
+            // 214 816 blocks: 53 bitmap blocks, so the bitmap extension chain is read; xdftool info says 109 872 128 free.
+            assert_eq!(fs.info().free_bytes, Some(109_872_128));
+        }
         seen += 1;
     }
     assert!(seen > 0);
