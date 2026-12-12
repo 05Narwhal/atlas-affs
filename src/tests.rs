@@ -191,12 +191,6 @@ fn reference_images_read_equal() {
         }
         let fs = open(&std::fs::read(&p).unwrap());
         let n = compare_tree(&fs, fs.root(), &exp);
-        eprintln!(
-            "{}: {} files equal ({})",
-            p.display(),
-            n,
-            fs.dos_type().name()
-        );
         assert!(n > 0);
         if p.file_name().is_some_and(|n| n == "big.hdf") {
             // 214 816 blocks: 53 bitmap blocks, so the bitmap extension chain is read; xdftool info says 109 872 128 free.
