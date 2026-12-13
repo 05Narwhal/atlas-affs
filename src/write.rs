@@ -875,12 +875,12 @@ impl Inner {
         }
         let bytes = self.valid_name(new_name)?;
         let np = self.dir_hdr(new_parent)?;
-        if let Some(x) = self.find(&np, &bytes)? {
-            if x.block != h.block {
-                return Err(Error::AlreadyExists {
-                    name: new_name.into(),
-                });
-            }
+        if let Some(x) = self.find(&np, &bytes)?
+            && x.block != h.block
+        {
+            return Err(Error::AlreadyExists {
+                name: new_name.into(),
+            });
         }
         if h.sec == ST_USERDIR {
             // Not into itself or below itself.

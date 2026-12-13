@@ -193,7 +193,9 @@ pub(crate) fn to_amiga(t: Timestamp) -> (u32, u32, u32) {
         .saturating_sub(DAYS_1970_TO_1978)
         .max(0);
     let rem = s.rem_euclid(86_400);
-    let ticks = (rem % 60) * 50 + i64::from(t.subsec_nanos() / 20_000_000);
+    let ticks = (rem % 60)
+        .saturating_mul(50)
+        .saturating_add(i64::from(t.subsec_nanos() / 20_000_000));
     (
         u32::try_from(days).unwrap_or(u32::MAX),
         u32::try_from(rem / 60).unwrap_or(0),
