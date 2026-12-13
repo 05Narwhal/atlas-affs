@@ -43,6 +43,8 @@ pub(crate) struct Inner {
     pub(crate) total: u32,
     pub(crate) root: u32,
     pub(crate) free_blocks: Option<u64>,
+    /// The write side, when mounted for writing.
+    pub(crate) write: Option<crate::write::Writer>,
 }
 
 /// A parsed header block (a file, a folder, the root, a link).
@@ -101,7 +103,7 @@ impl Layout {
 }
 
 impl Inner {
-    fn open(source: Arc<dyn BlockSource>, options: MountOptions) -> Result<Self> {
+    pub(crate) fn open(source: Arc<dyn BlockSource>, options: MountOptions) -> Result<Self> {
         let len = source.len();
         if len < 4096 {
             return Err(corrupt(
@@ -155,6 +157,7 @@ impl Inner {
             total,
             root: 0,
             free_blocks: None,
+            write: None,
         };
         // Where the root block is: the middle of the volume, or what the boot block says.
         let mut candidates = vec![total / 2, total.saturating_add(1) / 2];
@@ -502,12 +505,12 @@ impl AffsFile {
 
 impl Inner {
     /// The pointers of a header block: data block 1 is the last of the table.
-    fn pointers_of(&self, block: &u32, count: u32) -> Result<Vec<u32>> {
+    pub(crate) fn pointers_of(&self, block: &u32, count: u32) -> Result<Vec<u32>> {
         let buf = self.block(*block)?;
         self.pointer_list(&buf, count, *block)
     }
 
-    fn pointer_list(&self, buf: &[u8], count: u32, at: u32) -> Result<Vec<u32>> {
+    pub(crate) fn pointer_list(&self, buf: &[u8], count: u32, at: u32) -> Result<Vec<u32>> {
         let ht = self.ht_size();
         let count = count as usize;
         if count > ht {
@@ -646,6 +649,13 @@ impl Affs {
 }
 
 impl FileSystem for Affs {
+    fn writer(&self) -> Option<&dyn atlas_fs_core::fs::FileSystemWrite> {
+        self.inner
+            .write
+            .as_ref()
+            .map(|_| self as &dyn atlas_fs_core::fs::FileSystemWrite)
+    }
+
     // Operands are bounded: a block is at most 64 KiB, lengths are bytes, counts are of blocks.
     #[allow(clippy::arithmetic_side_effects)]
     fn info(&self) -> VolumeInfo {

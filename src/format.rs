@@ -167,3 +167,36 @@ pub(crate) fn amiga_time(days: u32, mins: u32, ticks: u32) -> Option<Timestamp> 
         (ticks % 50).saturating_mul(20_000_000),
     ))
 }
+
+/// Sets word `index` of `block` (nothing past the end: callers have checked the block size).
+pub(crate) fn set_word(block: &mut [u8], index: usize, value: u32) {
+    if let Some(at) = index.checked_mul(4)
+        && let Some(dst) = block.get_mut(at..at.saturating_add(4))
+    {
+        dst.copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// Makes the block sum to 0 by setting the checksum word at `index` (5 for headers, extension
+/// and OFS data blocks, 0 for bitmap blocks).
+pub(crate) fn seal(block: &mut [u8], index: usize) {
+    set_word(block, index, 0);
+    let sum = sum_words(block);
+    set_word(block, index, 0u32.wrapping_sub(sum));
+}
+
+/// A timestamp as the days, minutes and ticks of a header (the clock starts 1978-01-01).
+pub(crate) fn to_amiga(t: Timestamp) -> (u32, u32, u32) {
+    let s = t.unix_seconds();
+    let days = s
+        .div_euclid(86_400)
+        .saturating_sub(DAYS_1970_TO_1978)
+        .max(0);
+    let rem = s.rem_euclid(86_400);
+    let ticks = (rem % 60) * 50 + i64::from(t.subsec_nanos() / 20_000_000);
+    (
+        u32::try_from(days).unwrap_or(u32::MAX),
+        u32::try_from(rem / 60).unwrap_or(0),
+        u32::try_from(ticks).unwrap_or(0),
+    )
+}

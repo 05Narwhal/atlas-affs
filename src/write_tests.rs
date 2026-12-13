@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The writer through `FileSystemWrite`: the standard operations, power cuts in each, and what it
+//! refuses.
+
+use std::sync::Arc;
+
+use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes};
+use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+use atlas_fs_core::testkit::{CutMode, ops, run_crash_cuts};
+
+use crate::testkit::blank;
+use crate::{Affs, mount, mount_writable};
+
+const BS: u64 = 512;
+/// 8000 blocks: the root is block 4000 and the first bitmap page ends at block 4065, so a file
+/// allocated after the root crosses into the second page.
+const BLOCKS: u32 = 8000;
+
+fn data(len: u64, seed: u64) -> ops::Data {
+    ops::Data { len, seed }
+}
+
+fn extra_ops() -> Vec<ops::Op> {
+    use ops::Step::{Create, Folder, Overwrite, Remove, Rename};
+    let s = String::from;
+    let op = |name, setup: Vec<ops::Step>, steps: Vec<ops::Step>| ops::Op {
+        name,
+        setup,
+        steps,
+        heavy: false,
+    };
+    let mut many = ops::many_files(120);
+    many.name = "many-files-small";
+    many.heavy = false;
+    // 130 blocks of data: an extension block, and the allocation crosses a bitmap page.
+    let big = 130 * BS - 7;
+    vec![
+        many,
+        op(
+            "create-across-a-bitmap-page-with-an-extension",
+            vec![],
+            vec![Create(s("big"), data(big, 31))],
+        ),
+        op(
+            "remove-across-a-bitmap-page",
+            vec![Create(s("big"), data(big, 32))],
+            vec![Remove(s("big"))],
+        ),
+        op(
+            "overwrite-across-a-bitmap-page",
+            vec![
+                Create(s("big"), data(big, 33)),
+                Create(s("pad"), data(BS, 1)),
+            ],
+            vec![Overwrite(s("big"), data(big + 3000, 34))],
+        ),
+        op(
+            "nested",
+            vec![Folder(s("p"))],
+            vec![
+                Folder(s("p/q")),
+                Create(s("p/q/f"), data(1500, 3)),
+                Create(s("p/g"), data(40, 4)),
+            ],
+        ),
+        op(
+            "move-a-folder",
+            vec![
+                Folder(s("from")),
+                Folder(s("to")),
+                Folder(s("from/sub")),
+                Create(s("from/sub/f"), data(700, 5)),
+            ],
+            vec![Rename(s("from/sub"), s("to/sub"))],
+        ),
+        op(
+            "rename-a-folder-to-another-chain",
+            vec![Folder(s("d")), Create(s("d/f"), data(9, 1))],
+            vec![Rename(s("d"), s("another name"))],
+        ),
+        op(
+            "rename-in-the-same-chain",
+            vec![Create(s("File"), data(9, 1))],
+            vec![Rename(s("File"), s("fILE"))],
+        ),
+        // Names that hash into one chain: the chain grows and loses a middle entry.
+        op(
+            "chain-of-names",
+            (0..60)
+                .map(|i| Create(format!("c{i:02}"), data(i, i)))
+                .collect(),
+            vec![
+                Remove(s("c07")),
+                Rename(s("c20"), s("renamed twenty")),
+                Create(s("c99"), data(5, 5)),
+            ],
+        ),
+    ]
+}
+
+fn image(dos: u8) -> Vec<u8> {
+    blank(dos, BLOCKS)
+}
+
+fn open(image: &[u8]) -> (Arc<MemTarget>, Affs) {
+    let target = Arc::new(MemTarget::new(image.to_vec()));
+    let volume = mount_writable(target.clone()).unwrap();
+    (target, volume)
+}
+
+fn writer(volume: &Affs) -> &dyn FileSystemWrite {
+    volume.writer().unwrap()
+}
+
+fn clean(volume: &Affs) -> Result<(), String> {
+    let report = writer(volume).check().map_err(|e| e.to_string())?;
+    if report.is_clean() {
+        Ok(())
+    } else {
+        Err(format!("check: {:?}", report.problems))
+    }
+}
+
+fn prepared(op: &ops::Op, dos: u8) -> Vec<u8> {
+    let (target, volume) = open(&image(dos));
+    op.prepare(&volume).unwrap();
+    writer(&volume).close().unwrap();
+    target.snapshot()
+}
+
+fn all_ops() -> Vec<ops::Op> {
+    let mut list: Vec<ops::Op> = ops::standard(BS).into_iter().filter(|o| !o.heavy).collect();
+    list.extend(extra_ops());
+    list
+}
+
+/// With `DISK_ATLAS_AFFS_CUTS=<folder>`, the image and what it must hold are left there for
+/// `tools/y4/check-linux.sh affs` (`xdftool` and `fstool` read it).
+fn dump(name: &str, op: &ops::Op, image: &[u8], dos: u8) {
+    let Some(folder) = std::env::var_os("DISK_ATLAS_AFFS_CUTS") else {
+        return;
+    };
+    // What a cut left that the writer's mount finishes goes to the outside checkers finished.
+    let target = Arc::new(MemTarget::new(image.to_vec()));
+    let repaired = mount_writable(target.clone()).unwrap();
+    writer(&repaired).close().unwrap();
+    let snapshot = target.snapshot();
+    let name = if snapshot == image {
+        name.to_owned()
+    } else {
+        std::fs::write(
+            std::path::Path::new(&folder).join(format!("rawstate-{name}-dos{dos}.bin")),
+            image,
+        )
+        .unwrap();
+        format!("fixed-{name}")
+    };
+    let volume = mount(Arc::new(MemTarget::new(snapshot.clone()))).unwrap();
+    let all = if op.heavy {
+        vec![op.before(), op.after()]
+    } else {
+        states(op)
+    };
+    let tree = all
+        .iter()
+        .find(|t| ops::verify(&volume, t, true, &[]).is_empty())
+        .cloned()
+        .unwrap_or_else(|| op.before());
+    let gone: Vec<String> = all
+        .iter()
+        .flat_map(|t| t.0.keys().cloned())
+        .filter(|p| !tree.0.contains_key(p))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    ops::dump(
+        std::path::Path::new(&folder),
+        &format!("{name}-dos{dos}"),
+        "affs",
+        &snapshot,
+        &tree,
+        &gone,
+    )
+    .unwrap();
+}
+
+/// Every state a cut may leave: the volume after the first `k` steps, for each `k`.
+fn states(op: &ops::Op) -> Vec<ops::Tree> {
+    (0..=op.steps.len())
+        .map(|k| {
+            let mut part = op.clone();
+            part.steps.truncate(k);
+            part.after()
+        })
+        .collect()
+}
+
+fn matches_a_state(volume: &Affs, op: &ops::Op) -> Result<(), String> {
+    let mut last = Vec::new();
+    for tree in states(op) {
+        let seen = ops::verify(volume, &tree, true, &[]);
+        if seen.is_empty() {
+            return Ok(());
+        }
+        last = seen;
+    }
+    Err(format!(
+        "none of the {} states fits, last: {:?}",
+        op.steps.len() + 1,
+        &last[..last.len().min(4)]
+    ))
+}
+
+/// A cut leaves the volume readable (a reader may see an item missing between an unlink and a
+/// link); the writer's mount finishes it, and then it is one of the steps' states and checks clean.
+fn judge(op: &ops::Op, image: &[u8]) -> Result<(), String> {
+    let target = Arc::new(MemTarget::new(image.to_vec()));
+    mount(target.clone()).map_err(|e| e.to_string())?;
+    let volume = mount_writable(target).map_err(|e| e.to_string())?;
+    clean(&volume)?;
+    matches_a_state(&volume, op).map_err(|e| format!("after repair: {e}"))
+}
+
+#[test]
+fn an_empty_volume_checks_clean_and_reads() {
+    for dos in 0..=7u8 {
+        if dos == 4 || dos == 5 {
+            continue;
+        }
+        let (_, volume) = open(&image(dos));
+        clean(&volume).unwrap();
+        assert!(ops::top_names(&volume).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn the_standard_operations_read_back_and_check_clean() {
+    for dos in [0u8, 1, 3, 7] {
+        for op in all_ops() {
+            let (target, volume) = open(&prepared(&op, dos));
+            op.run(&volume)
+                .unwrap_or_else(|e| panic!("{} (dos {dos}): {e}", op.name));
+            let seen = ops::verify(&volume, &op.after(), true, &[]);
+            assert!(seen.is_empty(), "{} (dos {dos}): {seen:?}", op.name);
+            clean(&volume).unwrap_or_else(|e| panic!("{} (dos {dos}): {e}", op.name));
+            writer(&volume).close().unwrap();
+            dump(&format!("done-{}", op.name), &op, &target.snapshot(), dos);
+            let again = mount(target.clone()).unwrap();
+            let seen = ops::verify(&again, &op.after(), true, &[]);
+            assert!(
+                seen.is_empty(),
+                "{} reopened (dos {dos}): {seen:?}",
+                op.name
+            );
+        }
+    }
+}
+
+fn cuts(mode: CutMode, label: &str, dos: u8) {
+    for op in all_ops() {
+        let start = prepared(&op, dos);
+        let found = run_crash_cuts(
+            mode,
+            &mut || start.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let volume = mount_writable(device)?;
+                op.run(&volume)?;
+                writer(&volume).close()
+            },
+            &mut |after, image| {
+                dump(&format!("cut-{label}-{}-{after}", op.name), &op, image, dos);
+                judge(&op, image)
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        assert!(
+            found.is_clean(),
+            "{} ({label}, dos {dos}): {found}",
+            op.name
+        );
+    }
+}
+
+#[test]
+fn a_cut_in_any_operation_leaves_the_old_volume_or_the_new_one() {
+    for dos in [0u8, 1, 7] {
+        cuts(CutMode::Fail, "fail", dos);
+    }
+}
+
+#[test]
+fn a_torn_write_leaves_the_old_volume_or_the_new_one() {
+    for dos in [0u8, 1] {
+        cuts(CutMode::TearSector, "torn", dos);
+    }
+}
+
+#[test]
+fn names_are_refused_when_they_cannot_be_stored() {
+    let (_, volume) = open(&image(1));
+    let w = writer(&volume);
+    let root = volume.root();
+    for bad in ["", ".", "..", "a/b", "a:b", "a\0b", "\u{20ac}"] {
+        assert!(matches!(
+            w.create_dir(root, bad, &NewTimes::default()),
+            Err(Error::InvalidName { .. })
+        ));
+    }
+    assert!(w.check_name(root, &"x".repeat(31)).is_err());
+    w.create_dir(root, "d", &NewTimes::default()).unwrap();
+    // The names are not case-sensitive.
+    assert!(matches!(
+        w.create_dir(root, "D", &NewTimes::default()),
+        Err(Error::AlreadyExists { .. })
+    ));
+}
+
+#[test]
+fn volumes_the_writer_refuses() {
+    // Blocks of more than 512 bytes and directory caches stay readable and are not written.
+    let dircache = blank(4, BLOCKS);
+    assert!(mount(Arc::new(MemTarget::new(dircache.clone()))).is_ok());
+    assert!(mount_writable(Arc::new(MemTarget::new(dircache))).is_err());
+    let sample = Arc::new(MemTarget::new(crate::testkit::SAMPLE.to_vec()));
+    assert!(mount_writable(sample).is_ok());
+}
+
+#[test]
+fn a_comment_and_the_read_only_flag_are_written() {
+    use atlas_fs_core::fs::FileAttributes;
+    let (_, volume) = open(&image(1));
+    let w = writer(&volume);
+    let root = volume.root();
+    let f = w
+        .create_file(
+            root,
+            "f",
+            &mut &b"hi"[..],
+            2,
+            &NewTimes::default(),
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    w.write_xattr(f, crate::COMMENT_ATTR, &mut &b"a note"[..], 6, &mut |_| {
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    w.set_attributes(f, FileAttributes(FileAttributes::READ_ONLY))
+        .unwrap();
+    assert_eq!(
+        volume.read_xattr(f, crate::COMMENT_ATTR, 100).unwrap(),
+        Some(b"a note".to_vec())
+    );
+    assert_eq!(volume.metadata(f).unwrap().owner.unwrap().mode & 0o200, 0);
+    w.remove_xattr(f, crate::COMMENT_ATTR).unwrap();
+    assert!(volume.xattrs(f).unwrap().is_empty());
+    clean(&volume).unwrap();
+}
+
+/// The 64 MiB file and the 10 000-file folder.
+#[test]
+#[ignore = "large: seconds to minutes"]
+fn the_heavy_operations() {
+    for op in ops::standard(BS) {
+        if !op.heavy {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let (target, volume) = open(&blank(1, 200_000));
+        op.prepare(&volume).unwrap();
+        op.run(&volume)
+            .unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        let ran = started.elapsed();
+        let seen = ops::verify(&volume, &op.after(), true, &[]);
+        assert!(
+            seen.is_empty(),
+            "{}: {:?}",
+            op.name,
+            &seen[..seen.len().min(5)]
+        );
+        clean(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        writer(&volume).close().unwrap();
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("{}: run {ran:?}, all {:?}", op.name, started.elapsed());
+        }
+        dump(&format!("done-{}", op.name), &op, &target.snapshot(), 1);
+    }
+}
