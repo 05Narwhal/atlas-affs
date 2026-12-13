@@ -274,7 +274,7 @@ fn cuts(mode: CutMode, label: &str, dos: u8) {
                 // The images are 4 MB each: the outside checkers get the FFS cuts of every operation
                 // and the others' cuts of the operations that move names.
                 let names = ["name", "move", "rename", "nested"];
-                if label == "fail" && (dos == 1 || names.iter().any(|n| op.name.contains(n))) {
+                if label == "fail" && (dos <= 1 || names.iter().any(|n| op.name.contains(n))) {
                     dump(&format!("cut-{label}-{}-{after}", op.name), &op, image, dos);
                 }
                 judge(&op, image)
@@ -445,4 +445,94 @@ fn the_write_fuzz_entry_runs_on_its_seeds() {
             damaged[at] ^= 0xff;
         }
     }
+}
+
+/// A cut in the 64 MiB file and in the 10 000-file folder (at most 64 cut points each, on a
+/// 100 MiB volume whose 50 bitmap pages need the bitmap extension blocks): every cut mounts,
+/// repairs, checks clean and holds a prefix of the steps.
+#[test]
+#[ignore = "large: minutes"]
+fn a_cut_in_the_heavy_operations_leaves_a_prefix() {
+    for op in ops::standard(BS) {
+        if !op.heavy {
+            continue;
+        }
+        let start = {
+            let (target, volume) = open(&blank(1, 200_000));
+            op.prepare(&volume).unwrap();
+            writer(&volume).close().unwrap();
+            target.snapshot()
+        };
+        let found = run_crash_cuts(
+            CutMode::Fail,
+            &mut || start.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let volume = mount_writable(device)?;
+                op.run(&volume)?;
+                writer(&volume).close()
+            },
+            &mut |_, image| {
+                let target = Arc::new(MemTarget::new(image.to_vec()));
+                let volume = mount_writable(target).map_err(|e| e.to_string())?;
+                clean(&volume)?;
+                // The folder of many files holds the first k files; anything else is all or nothing.
+                let k = match volume
+                    .lookup(volume.root(), "many")
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(dir) if op.name == "many-files" => {
+                        let mut stream = volume.read_dir(dir).map_err(|e| e.to_string())?;
+                        let mut batch = atlas_fs_core::fs::DirBatch::default();
+                        let mut n = 1usize;
+                        loop {
+                            batch.clear();
+                            let p = stream
+                                .next_batch(&mut batch, 4096)
+                                .map_err(|e| e.to_string())?;
+                            n += batch.iter().count();
+                            if p == atlas_fs_core::fs::DirProgress::Done {
+                                break n;
+                            }
+                        }
+                    }
+                    _ => usize::from(op.name != "many-files") * op.steps.len(),
+                };
+                let mut part = op.clone();
+                part.steps.truncate(k);
+                let seen = ops::verify(&volume, &part.after(), true, &[]);
+                if seen.is_empty() {
+                    return Ok(());
+                }
+                // The large file may also be absent (the cut before the link).
+                let mut none = op.clone();
+                none.steps.clear();
+                let seen = ops::verify(&volume, &none.after(), true, &[]);
+                if seen.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("k = {k}: {:?}", &seen[..seen.len().min(3)]))
+                }
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        assert!(found.is_clean(), "{}: {found}", op.name);
+    }
+}
+
+#[test]
+fn the_volume_clock_is_the_hosts_local_time() {
+    let stamp = |offset: i32| {
+        let target = Arc::new(MemTarget::new(image(1)));
+        let options = crate::MountOptions {
+            utc_offset_secs: offset,
+            ..Default::default()
+        };
+        let volume = crate::mount_writable_with(target as Arc<dyn BlockTarget>, options).unwrap();
+        let d = writer(&volume)
+            .create_dir(volume.root(), "d", &NewTimes::default())
+            .unwrap();
+        volume.metadata(d).unwrap().modified.unwrap().unix_seconds()
+    };
+    let (utc, east) = (stamp(0), stamp(3600));
+    assert!((east - utc - 3600).abs() <= 2, "{utc} {east}");
 }

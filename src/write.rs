@@ -51,6 +51,7 @@ const BATCH: usize = 64 * 1024;
 /// The write side of a mounted volume.
 pub(crate) struct Writer {
     target: Arc<dyn BlockTarget>,
+    utc_offset: i32,
     state: Mutex<WState>,
 }
 
@@ -178,9 +179,12 @@ fn e(back: usize) -> usize {
     Layout::from_end(WRITE_BLOCK, back)
 }
 
-/// The current time as a header's days, minutes and ticks.
-fn now() -> (u32, u32, u32) {
-    to_amiga(Timestamp::from_system_time(SystemTime::now()))
+/// A UTC time as the volume's local clock reads: days, minutes and ticks.
+fn local(t: Timestamp, utc_offset: i32) -> (u32, u32, u32) {
+    to_amiga(Timestamp::from_unix(
+        t.unix_seconds().saturating_add(i64::from(utc_offset)),
+        t.subsec_nanos(),
+    ))
 }
 
 fn io_read(err: std::io::Error) -> Error {
@@ -194,6 +198,17 @@ fn io_read(err: std::io::Error) -> Error {
 }
 
 impl Inner {
+    fn utc_offset(&self) -> i32 {
+        self.write.as_ref().map_or(0, |w| w.utc_offset)
+    }
+
+    fn now(&self) -> (u32, u32, u32) {
+        local(
+            Timestamp::from_system_time(SystemTime::now()),
+            self.utc_offset(),
+        )
+    }
+
     fn writer(&self) -> Result<&Writer> {
         self.write
             .as_ref()
@@ -572,7 +587,7 @@ impl Inner {
         self.put(child, cbuf, 5)?;
         set_word(&mut pbuf, 6 + slot, child);
         let sec = i32::from_be_bytes(word(&pbuf, e(1)).to_be_bytes());
-        self.set_date(&mut pbuf, sec, now());
+        self.set_date(&mut pbuf, sec, self.now());
         self.put(parent, &mut pbuf, 5)
     }
 
@@ -584,7 +599,7 @@ impl Inner {
         if head == h.block {
             set_word(&mut pbuf, 6 + slot, h.next_hash);
             let sec = i32::from_be_bytes(word(&pbuf, e(1)).to_be_bytes());
-            self.set_date(&mut pbuf, sec, now());
+            self.set_date(&mut pbuf, sec, self.now());
             return self.put(h.parent, &mut pbuf, 5);
         }
         let mut n = head;
@@ -749,7 +764,7 @@ impl Inner {
         }
         let b = self.alloc(st, 1)?[0];
         let result = (|| {
-            let mut buf = self.new_header(b, ST_USERDIR, &bytes, pd.block, now())?;
+            let mut buf = self.new_header(b, ST_USERDIR, &bytes, pd.block, self.now())?;
             self.link(pd.block, b, &mut buf, &bytes)
         })();
         match result {
@@ -787,7 +802,9 @@ impl Inner {
         let result = (|| {
             self.stream_data(dblocks, header, data, len, progress)?;
             self.write_ext(header, dblocks, eblocks)?;
-            let date = times.modified.map_or_else(now, to_amiga);
+            let date = times
+                .modified
+                .map_or_else(|| self.now(), |t| local(t, self.utc_offset()));
             let mut buf = self.new_header(header, ST_FILE, &bytes, pd.block, date)?;
             self.fill_file(&mut buf, dblocks, eblocks, len);
             self.link(pd.block, header, &mut buf, &bytes)
@@ -827,7 +844,7 @@ impl Inner {
             self.write_ext(h.block, dblocks, eblocks)?;
             let mut buf = self.block(h.block)?;
             self.fill_file(&mut buf, dblocks, eblocks, len);
-            self.set_date(&mut buf, ST_FILE, now());
+            self.set_date(&mut buf, ST_FILE, self.now());
             self.put(h.block, &mut buf, 5)
         })();
         if let Err(err) = result {
@@ -1079,6 +1096,7 @@ pub fn mount_writable_with(
     };
     inner.write = Some(Writer {
         target,
+        utc_offset: options.utc_offset_secs,
         state: Mutex::new(WState {
             bm: Bitmap {
                 pages: Vec::new(),

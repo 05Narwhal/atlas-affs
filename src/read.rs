@@ -28,6 +28,9 @@ pub(crate) const FIRST_BLOCK: u32 = 2;
 pub struct MountOptions {
     /// The block size, for a volume that is not 512 bytes a block. Tried from 512 up when `None`.
     pub block_size: Option<u32>,
+    /// Seconds east of UTC: the clock of the volume is local time, and a writer stamps the local
+    /// time of its host (`mount_writable_with` only).
+    pub utc_offset_secs: i32,
 }
 
 /// A mounted Amiga volume (read side).
