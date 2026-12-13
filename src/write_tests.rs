@@ -425,3 +425,24 @@ fn the_heavy_operations() {
         dump(&format!("done-{}", op.name), &op, &target.snapshot(), 1);
     }
 }
+
+#[test]
+fn the_write_fuzz_entry_runs_on_its_seeds() {
+    for (n, seed) in crate::testkit::write_seeds().into_iter().enumerate() {
+        if let Some(folder) = std::env::var_os("DISK_ATLAS_AFFS_SEEDS") {
+            std::fs::write(
+                std::path::Path::new(&folder).join(format!("write-seed-{n}")),
+                &seed,
+            )
+            .unwrap();
+        }
+        crate::testkit::fuzz_write(&seed);
+        // And on one-byte damage across the first blocks of the volume.
+        let mut damaged = seed.clone();
+        for at in (8..seed.len().min(8 + 4096)).step_by(5) {
+            damaged[at] ^= 0xff;
+            crate::testkit::fuzz_write(&damaged);
+            damaged[at] ^= 0xff;
+        }
+    }
+}
