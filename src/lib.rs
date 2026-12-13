@@ -49,6 +49,6 @@ mod write;
 
 pub use format::{DosType, MAX_COMMENT_LEN, MAX_LONG_NAME_LEN, MAX_NAME_LEN};
 pub use read::{Affs, COMMENT_ATTR, MountOptions, mount, mount_with};
-pub use write::{mount_writable, mount_writable_with};
+pub use write::{mount_writable, mount_writable_with, write_check};
 #[cfg(test)]
 mod write_tests;

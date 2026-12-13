@@ -172,7 +172,7 @@ fn dump(name: &str, op: &ops::Op, image: &[u8], dos: u8) {
     let gone: Vec<String> = all
         .iter()
         .flat_map(|t| t.0.keys().cloned())
-        .filter(|p| !tree.0.contains_key(p))
+        .filter(|p| !tree.0.keys().any(|k| k.eq_ignore_ascii_case(p)))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -271,7 +271,12 @@ fn cuts(mode: CutMode, label: &str, dos: u8) {
                 writer(&volume).close()
             },
             &mut |after, image| {
-                dump(&format!("cut-{label}-{}-{after}", op.name), &op, image, dos);
+                // The images are 4 MB each: the outside checkers get the FFS cuts of every operation
+                // and the others' cuts of the operations that move names.
+                let names = ["name", "move", "rename", "nested"];
+                if label == "fail" && (dos == 1 || names.iter().any(|n| op.name.contains(n))) {
+                    dump(&format!("cut-{label}-{}-{after}", op.name), &op, image, dos);
+                }
                 judge(&op, image)
             },
         )
@@ -326,6 +331,36 @@ fn volumes_the_writer_refuses() {
     assert!(mount_writable(Arc::new(MemTarget::new(dircache))).is_err());
     let sample = Arc::new(MemTarget::new(crate::testkit::SAMPLE.to_vec()));
     assert!(mount_writable(sample).is_ok());
+    // The read-only preflight says the same without writing.
+    let source = |b: Vec<u8>| Arc::new(atlas_fs_core::io::block::MemSource::new(b));
+    assert!(crate::write_check(source(blank(4, BLOCKS))).is_err());
+    assert!(crate::write_check(source(blank(1, BLOCKS))).is_ok());
+    // A hard link: a header whose secondary type says so.
+    let (target, volume) = open(&image(1));
+    let f = writer(&volume)
+        .create_file(
+            volume.root(),
+            "f",
+            &mut &b"x"[..],
+            1,
+            &NewTimes::default(),
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    let mut linked = target.snapshot();
+    let at = f.0 as usize * 512;
+    linked[at + 508..at + 512].copy_from_slice(&(-4i32).to_be_bytes());
+    let sum = linked[at..at + 512]
+        .chunks(4)
+        .map(|w| u32::from_be_bytes(w.try_into().unwrap()))
+        .fold(0u32, u32::wrapping_add);
+    let old = u32::from_be_bytes(linked[at + 20..at + 24].try_into().unwrap());
+    linked[at + 20..at + 24].copy_from_slice(&old.wrapping_sub(sum).to_be_bytes());
+    assert!(mount(Arc::new(MemTarget::new(linked.clone()))).is_ok());
+    let refused = mount_writable(Arc::new(MemTarget::new(linked)))
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("hard links"), "{refused}");
 }
 
 #[test]

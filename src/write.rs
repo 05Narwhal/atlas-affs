@@ -927,14 +927,7 @@ impl Inner {
     /// says it is not valid.
     fn repair(&self, st: &mut WState, flag_valid: bool) -> Result<()> {
         let mut sc = self.scan(&st.bm, false)?;
-        if sc.links {
-            return Err(Error::unsupported("writing a volume with hard links"));
-        }
-        if sc.damaged() {
-            return Err(Error::unsupported(
-                "writing a volume that has errors (check and repair it first)",
-            ));
-        }
+        refuse(&sc)?;
         let all = FIRST_BLOCK..self.total;
         if !flag_valid {
             for b in all.clone() {
@@ -966,9 +959,7 @@ impl Inner {
         }
         if relinked {
             sc = self.scan(&st.bm, false)?;
-            if sc.damaged() {
-                return Err(Error::unsupported("writing a volume that has errors"));
-            }
+            refuse(&sc)?;
         }
         for b in all {
             if !st.bm.is_free(b) && !sc.is_seen(b) {
@@ -1022,11 +1013,50 @@ impl Inner {
     }
 }
 
+/// The volumes the writer refuses after a walk: hard links, and damage.
+fn refuse(sc: &Scan) -> Result<()> {
+    if sc.links {
+        return Err(Error::unsupported("writing a volume with hard links"));
+    }
+    if sc.damaged() {
+        return Err(Error::unsupported(
+            "writing a volume that has errors (check and repair it first)",
+        ));
+    }
+    Ok(())
+}
+
 fn done_report(progress: &mut dyn FnMut(u64) -> ControlFlow<()>, done: u64) -> Result<()> {
     if progress(done).is_break() {
         Err(Error::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// Why the volume in `source` cannot be written (a directory cache, blocks of more than 512 bytes,
+/// hard links, a bitmap that is not there, damage), by reading only. `Ok` when writing can be
+/// turned on.
+pub fn write_check(source: Arc<dyn atlas_fs_core::io::block::BlockSource>) -> Result<()> {
+    let inner = Inner::open(source, MountOptions::default())?;
+    let (bm, _) = inner.writable_parts()?;
+    refuse(&inner.scan(&bm, false)?)
+}
+
+impl Inner {
+    /// The refusals that need no walk, and the bitmap with whether its flag says it is valid.
+    fn writable_parts(&self) -> Result<(Bitmap, bool)> {
+        if self.dos.dircache() {
+            return Err(Error::unsupported(
+                "writing a directory-cache volume (DOS\\4, DOS\\5): the cache blocks would go stale",
+            ));
+        }
+        if self.bs != WRITE_BLOCK {
+            return Err(Error::unsupported(
+                "writing a volume of blocks larger than 512 bytes",
+            ));
+        }
+        self.load_bitmap()
     }
 }
 
@@ -1042,17 +1072,7 @@ pub fn mount_writable_with(
     options: MountOptions,
 ) -> Result<crate::Affs> {
     let mut inner = Inner::open(Arc::clone(&target) as _, options)?;
-    if inner.dos.dircache() {
-        return Err(Error::unsupported(
-            "writing a directory-cache volume (DOS\\4, DOS\\5): the cache blocks would go stale",
-        ));
-    }
-    if inner.bs != WRITE_BLOCK {
-        return Err(Error::unsupported(
-            "writing a volume of blocks larger than 512 bytes",
-        ));
-    }
-    let (bm, flag) = inner.load_bitmap()?;
+    let (bm, flag) = inner.writable_parts()?;
     let mut state = WState {
         bm,
         cursor: inner.root,
