@@ -27,11 +27,11 @@ Hard links are listed as other entries and cannot be opened (their layout is not
 
 ```toml
 [dependencies]
-atlas-affs = "26.1.0-a"
+atlas-affs = "26.1.1-a"
 ```
 
 Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, and a stage letter (`a` alpha, `b` beta, `s` stable). Cargo treats a stage suffix as a pre-release, so name the version exactly as above.
 
 ## Licence
 
-GPL-3.0-or-later.
+Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT license ([LICENSE-MIT](LICENSE-MIT)) at your option.
